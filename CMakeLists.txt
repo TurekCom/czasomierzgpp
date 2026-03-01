@@ -4,6 +4,12 @@ project(CzasomierzCpp VERSION 0.1.0)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED True)
 
+# Build without VC++ Redistributable dependency on target machines.
+# /MT for Release and /MTd for Debug.
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 # Add include directory for nlohmann/json
 include_directories(include)
 add_executable(${PROJECT_NAME} WIN32 src/main.cpp)

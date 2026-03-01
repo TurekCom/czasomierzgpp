@@ -2,61 +2,139 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <sapi.h>
-#include <shlobj.h> // For SHGetFolderPathW
-#include <iostream>
+#include <shlobj.h>
 #include <string>
 #include <vector>
 #include <fstream>
-#include <filesystem> // For std::filesystem
+#include <filesystem>
+#include <algorithm>
 #include "nlohmann/json.hpp"
 
-// Use nlohmann/json library
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
-// --- Defines for custom messages and IDs ---
+#ifndef NIN_SELECT
+#define NIN_SELECT (WM_USER + 0)
+#endif
+#ifndef NIN_KEYSELECT
+#define NIN_KEYSELECT (WM_USER + 1)
+#endif
+
 #define WM_TRAYICON (WM_USER + 1)
 #define ID_TRAY_APP_ICON 1001
-#define ID_TIMER 1002
+#define ID_TIMER_ANNOUNCE 1002
+#define ID_TIMER_ENTER_SINGLE 1003
 
-// Menu Item IDs
 #define IDM_EXIT 2001
 #define IDM_TOGGLE_ENABLED 2002
 #define IDM_SETTINGS 2003
 #define IDM_SAY_TIME_NOW 2004
 
-// --- Settings Structure and Globals ---
+#define IDM_VOICE_BASE 3000
+#define IDM_RATE_BASE 4000
+#define IDM_INTERVAL_BASE 5000
+
+#define IDC_VOICE_COMBO 6001
+#define IDC_RATE_COMBO 6002
+#define IDC_INTERVAL_COMBO 6003
+#define IDC_START_HOUR_COMBO 6004
+#define IDC_START_MINUTE_COMBO 6005
+#define IDC_END_HOUR_COMBO 6006
+#define IDC_END_MINUTE_COMBO 6007
+
+struct VoiceInfo {
+    std::wstring id;
+    std::wstring name;
+};
+
 struct Settings {
     int interval_minutes = 30;
     int start_hour = 7;
+    int start_minute = 0;
     int end_hour = 22;
-    long speech_rate = 0; // SAPI rate is -10 to 10
-    int voice_index = 0;
+    int end_minute = 0;
+    long speech_rate = 0;
+    std::wstring voice_id;
     bool enabled = true;
 };
 
-Settings g_settings;
-HWND g_hMainWnd;
-NOTIFYICONDATA g_nid;
-ISpVoice *g_pVoice = NULL;
+struct IntervalOption {
+    int minutes;
+    const wchar_t* label;
+};
 
-// --- Function Prototypes ---
+static const IntervalOption kIntervalOptions[] = {
+    {1, L"Co 1 minutę"},
+    {15, L"Co 15 minut"},
+    {30, L"Co 30 minut"},
+    {60, L"Co 60 minut"}
+};
+
+Settings g_settings;
+HWND g_hMainWnd = nullptr;
+NOTIFYICONDATA g_nid{};
+ISpVoice* g_pVoice = nullptr;
+std::vector<VoiceInfo> g_voiceCache;
+
+bool g_pendingTrayEnter = false;
+DWORD g_lastTrayEnterTick = 0;
+const UINT kDoubleEnterThresholdMs = 450;
+
 LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+LRESULT CALLBACK SettingsWndProc(HWND, UINT, WPARAM, LPARAM);
 void AddTrayIcon(HWND);
 void RemoveTrayIcon();
 void ShowContextMenu(HWND);
-void UpdateTrayMenu();
-void Speak(const std::wstring& text, bool force = false);
+void Speak(const std::wstring& text, bool force = false, bool interrupt = false, bool sync = false);
 void RunInteractiveConfig();
 void LoadSettings();
 void SaveSettings();
 fs::path GetSettingsPath();
-std::vector<std::wstring> GetSapiVoices();
+std::vector<VoiceInfo> GetSapiVoices();
+void RefreshVoiceCache();
+void SayCurrentTime(bool force = true);
+bool ApplyVoiceById(const std::wstring& voiceId);
+void EnsureValidVoiceSelection();
+void SpeakVoiceRatePreview(const std::wstring& voiceId, long rate);
+bool FindVoiceTokenById(const std::wstring& voiceId, ISpObjectToken** tokenOut);
 
-// --- SAPI Functions ---
+std::string WideToUtf8(const std::wstring& text) {
+    if (text.empty()) {
+        return std::string();
+    }
+    const int size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 0) {
+        return std::string();
+    }
+    std::string out(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, out.data(), size, nullptr, nullptr);
+    if (!out.empty()) {
+        out.pop_back();
+    }
+    return out;
+}
+
+std::wstring Utf8ToWide(const std::string& text) {
+    if (text.empty()) {
+        return std::wstring();
+    }
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, nullptr, 0);
+    if (size <= 0) {
+        return std::wstring();
+    }
+    std::wstring out(static_cast<size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, out.data(), size);
+    if (!out.empty()) {
+        out.pop_back();
+    }
+    return out;
+}
+
 bool InitializeSAPI() {
-    if (FAILED(CoInitialize(NULL))) return false;
-    HRESULT hr = CoCreateInstance(CLSID_SpVoice, NULL, CLSCTX_ALL, IID_ISpVoice, (void **)&g_pVoice);
+    if (FAILED(CoInitialize(nullptr))) {
+        return false;
+    }
+    const HRESULT hr = CoCreateInstance(CLSID_SpVoice, nullptr, CLSCTX_ALL, IID_ISpVoice, reinterpret_cast<void**>(&g_pVoice));
     if (FAILED(hr)) {
         CoUninitialize();
         return false;
@@ -67,186 +145,320 @@ bool InitializeSAPI() {
 void UninitializeSAPI() {
     if (g_pVoice) {
         g_pVoice->Release();
-        g_pVoice = NULL;
+        g_pVoice = nullptr;
     }
     CoUninitialize();
 }
 
-void Speak(const std::wstring& text, bool force) {
-    if (g_pVoice && (g_settings.enabled || force)) {
-        // Set voice
-        ISpObjectTokenCategory* pSpCategory = NULL;
-        if (SUCCEEDED(CoCreateInstance(CLSID_SpObjectTokenCategory, NULL, CLSCTX_ALL, IID_ISpObjectTokenCategory, (void**)&pSpCategory))) {
-            if (SUCCEEDED(pSpCategory->SetId(SPCAT_VOICES, FALSE))) {
-                IEnumSpObjectTokens* pEnumTokens = NULL;
-                if (SUCCEEDED(pSpCategory->EnumTokens(NULL, NULL, &pEnumTokens))) {
-                    ULONG count = 0;
-                    pEnumTokens->GetCount(&count);
-                    if (g_settings.voice_index < (int)count) {
-                        ISpObjectToken* pVoiceToken = NULL;
-                        if (SUCCEEDED(pEnumTokens->Item(g_settings.voice_index, &pVoiceToken))) {
-                            g_pVoice->SetVoice(pVoiceToken);
-                            pVoiceToken->Release();
-                        }
-                    }
-                    pEnumTokens->Release();
-                }
-            }
-            pSpCategory->Release();
+bool FindVoiceTokenById(const std::wstring& voiceId, ISpObjectToken** tokenOut) {
+    if (!tokenOut) {
+        return false;
+    }
+    *tokenOut = nullptr;
+
+    if (voiceId.empty()) {
+        return false;
+    }
+
+    ISpObjectTokenCategory* category = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_SpObjectTokenCategory, nullptr, CLSCTX_ALL, IID_ISpObjectTokenCategory, reinterpret_cast<void**>(&category)))) {
+        return false;
+    }
+
+    if (FAILED(category->SetId(SPCAT_VOICES, FALSE))) {
+        category->Release();
+        return false;
+    }
+
+    IEnumSpObjectTokens* tokens = nullptr;
+    if (FAILED(category->EnumTokens(nullptr, nullptr, &tokens))) {
+        category->Release();
+        return false;
+    }
+
+    bool found = false;
+    while (true) {
+        ISpObjectToken* token = nullptr;
+        ULONG fetched = 0;
+        if (FAILED(tokens->Next(1, &token, &fetched)) || fetched == 0 || !token) {
+            break;
         }
 
-        // Set rate
-        g_pVoice->SetRate(g_settings.speech_rate);
-        g_pVoice->Speak(text.c_str(), SPF_ASYNC, NULL);
+        WCHAR* tokenId = nullptr;
+        if (SUCCEEDED(token->GetId(&tokenId)) && tokenId) {
+            if (voiceId == tokenId) {
+                *tokenOut = token;
+                found = true;
+                CoTaskMemFree(tokenId);
+                break;
+            }
+            CoTaskMemFree(tokenId);
+        }
+
+        token->Release();
+    }
+
+    tokens->Release();
+    category->Release();
+    return found;
+}
+
+bool ApplyVoiceById(const std::wstring& voiceId) {
+    if (!g_pVoice || voiceId.empty()) {
+        return false;
+    }
+
+    ISpObjectToken* token = nullptr;
+    if (!FindVoiceTokenById(voiceId, &token) || !token) {
+        return false;
+    }
+
+    const HRESULT setHr = g_pVoice->SetVoice(token);
+    token->Release();
+    return SUCCEEDED(setHr);
+}
+
+std::vector<VoiceInfo> GetSapiVoices() {
+    std::vector<VoiceInfo> voices;
+    ISpObjectTokenCategory* category = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_SpObjectTokenCategory, nullptr, CLSCTX_ALL, IID_ISpObjectTokenCategory, reinterpret_cast<void**>(&category)))) {
+        return voices;
+    }
+
+    if (FAILED(category->SetId(SPCAT_VOICES, FALSE))) {
+        category->Release();
+        return voices;
+    }
+
+    IEnumSpObjectTokens* tokens = nullptr;
+    if (FAILED(category->EnumTokens(nullptr, nullptr, &tokens))) {
+        category->Release();
+        return voices;
+    }
+
+    ULONG count = 0;
+    tokens->GetCount(&count);
+
+    for (ULONG i = 0; i < count; ++i) {
+        ISpObjectToken* token = nullptr;
+        if (FAILED(tokens->Item(i, &token)) || !token) {
+            continue;
+        }
+
+        WCHAR* tokenId = nullptr;
+        WCHAR* tokenDesc = nullptr;
+        if (SUCCEEDED(token->GetId(&tokenId))) {
+            ISpDataKey* attr = nullptr;
+            if (SUCCEEDED(token->OpenKey(L"Attributes", &attr))) {
+                attr->GetStringValue(L"Name", &tokenDesc);
+                attr->Release();
+            }
+            VoiceInfo info;
+            info.id = tokenId;
+            info.name = tokenDesc ? tokenDesc : L"(Brak nazwy)";
+            voices.push_back(info);
+        }
+
+        if (tokenDesc) {
+            CoTaskMemFree(tokenDesc);
+        }
+        if (tokenId) {
+            CoTaskMemFree(tokenId);
+        }
+        token->Release();
+    }
+
+    tokens->Release();
+    category->Release();
+    return voices;
+}
+
+void RefreshVoiceCache() {
+    g_voiceCache = GetSapiVoices();
+}
+
+void EnsureValidVoiceSelection() {
+    RefreshVoiceCache();
+    if (g_voiceCache.empty()) {
+        g_settings.voice_id.clear();
+        return;
+    }
+
+    const auto it = std::find_if(g_voiceCache.begin(), g_voiceCache.end(), [](const VoiceInfo& v) {
+        return v.id == g_settings.voice_id;
+    });
+
+    if (it == g_voiceCache.end()) {
+        g_settings.voice_id = g_voiceCache.front().id;
     }
 }
 
-// --- Settings Management ---
-fs::path GetSettingsPath() {
-    PWSTR path_tmp;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, NULL, &path_tmp))) {
-        fs::path config_dir = fs::path(path_tmp) / "CzasomierzGlosowy";
-        CoTaskMemFree(path_tmp);
-        fs::create_directories(config_dir);
-        return config_dir / "settings.json";
+void Speak(const std::wstring& text, bool force, bool interrupt, bool sync) {
+    if (!g_pVoice || (!g_settings.enabled && !force)) {
+        return;
     }
-    return fs::path(""); // Fallback
+
+    EnsureValidVoiceSelection();
+    ApplyVoiceById(g_settings.voice_id);
+    g_pVoice->SetRate(g_settings.speech_rate);
+
+    DWORD flags = sync ? SPF_DEFAULT : SPF_ASYNC;
+    if (interrupt) {
+        flags |= SPF_PURGEBEFORESPEAK;
+    }
+    g_pVoice->Speak(text.c_str(), flags, nullptr);
+}
+
+void SpeakVoiceRatePreview(const std::wstring& voiceId, long rate) {
+    if (!g_pVoice) {
+        return;
+    }
+
+    const std::wstring originalVoice = g_settings.voice_id;
+    const long originalRate = g_settings.speech_rate;
+
+    if (!voiceId.empty()) {
+        ApplyVoiceById(voiceId);
+    }
+    g_pVoice->SetRate(rate);
+    g_pVoice->Speak(L"Próbka głosu. Jest godzina dwunasta trzydzieści.", SPF_DEFAULT | SPF_PURGEBEFORESPEAK, nullptr);
+
+    ApplyVoiceById(originalVoice);
+    g_pVoice->SetRate(originalRate);
+}
+
+fs::path GetSettingsPath() {
+    PWSTR pathTmp = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &pathTmp))) {
+        fs::path configDir = fs::path(pathTmp) / "CzasomierzGlosowy";
+        CoTaskMemFree(pathTmp);
+        fs::create_directories(configDir);
+        return configDir / "settings.json";
+    }
+    return fs::path();
 }
 
 void LoadSettings() {
-    fs::path settings_file = GetSettingsPath();
-    if (fs::exists(settings_file)) {
-        std::ifstream f(settings_file);
-        try {
-            json j = json::parse(f);
-            g_settings.interval_minutes = j.value("interval_minutes", 30);
-            g_settings.start_hour = j.value("start_hour", 7);
-            g_settings.end_hour = j.value("end_hour", 22);
-            g_settings.speech_rate = j.value("speech_rate", 0);
-            g_settings.voice_index = j.value("voice_index", 0);
-            g_settings.enabled = j.value("enabled", true);
-        } catch (json::parse_error&) {
-            // File is corrupted, use defaults
-        }
+    fs::path settingsFile = GetSettingsPath();
+    if (!fs::exists(settingsFile)) {
+        EnsureValidVoiceSelection();
+        return;
     }
+
+    std::ifstream f(settingsFile);
+    try {
+        const json j = json::parse(f);
+        g_settings.interval_minutes = j.value("interval_minutes", 30);
+        g_settings.start_hour = j.value("start_hour", 7);
+        g_settings.start_minute = j.value("start_minute", 0);
+        g_settings.end_hour = j.value("end_hour", 22);
+        g_settings.end_minute = j.value("end_minute", 0);
+        g_settings.speech_rate = j.value("speech_rate", 0L);
+        g_settings.enabled = j.value("enabled", true);
+
+        const std::string voiceIdUtf8 = j.value("voice_id", std::string());
+        if (!voiceIdUtf8.empty()) {
+            g_settings.voice_id = Utf8ToWide(voiceIdUtf8);
+        } else {
+            const int oldVoiceIndex = j.value("voice_index", 0);
+            RefreshVoiceCache();
+            if (!g_voiceCache.empty()) {
+                const int idx = std::clamp(oldVoiceIndex, 0, static_cast<int>(g_voiceCache.size()) - 1);
+                g_settings.voice_id = g_voiceCache[static_cast<size_t>(idx)].id;
+            }
+        }
+    } catch (const json::parse_error&) {
+    }
+
+    g_settings.interval_minutes = std::clamp(g_settings.interval_minutes, 1, 60);
+    g_settings.start_hour = std::clamp(g_settings.start_hour, 0, 23);
+    g_settings.start_minute = std::clamp(g_settings.start_minute, 0, 59);
+    g_settings.end_hour = std::clamp(g_settings.end_hour, 0, 23);
+    g_settings.end_minute = std::clamp(g_settings.end_minute, 0, 59);
+    g_settings.speech_rate = std::clamp(g_settings.speech_rate, -10L, 10L);
+
+    EnsureValidVoiceSelection();
 }
 
 void SaveSettings() {
-    fs::path settings_file = GetSettingsPath();
+    fs::path settingsFile = GetSettingsPath();
     json j;
     j["interval_minutes"] = g_settings.interval_minutes;
     j["start_hour"] = g_settings.start_hour;
+    j["start_minute"] = g_settings.start_minute;
     j["end_hour"] = g_settings.end_hour;
+    j["end_minute"] = g_settings.end_minute;
     j["speech_rate"] = g_settings.speech_rate;
-    j["voice_index"] = g_settings.voice_index;
+    j["voice_id"] = WideToUtf8(g_settings.voice_id);
     j["enabled"] = g_settings.enabled;
-    std::ofstream o(settings_file);
-    o << std::setw(4) << j << std::endl;
+    std::ofstream out(settingsFile);
+    out << std::setw(4) << j << std::endl;
 }
 
-// --- Main Application ---
-int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine, int nCmdShow) {
+void SayCurrentTime(bool force) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t buffer[128];
+    swprintf(buffer, 128, L"Jest godzina %d %02d", st.wHour, st.wMinute);
+    Speak(buffer, force, true, false);
+}
+
+bool IsWithinActiveWindow(const SYSTEMTIME& st) {
+    const int now = st.wHour * 60 + st.wMinute;
+    const int start = g_settings.start_hour * 60 + g_settings.start_minute;
+    const int end = g_settings.end_hour * 60 + g_settings.end_minute;
+
+    if (start == end) {
+        return true;
+    }
+    if (start < end) {
+        return now >= start && now < end;
+    }
+    return now >= start || now < end;
+}
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     const wchar_t CLASS_NAME[] = L"CzasomierzGlosowyWindowClass";
 
-    WNDCLASS wc = {};
+    WNDCLASS wc{};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInstance;
     wc.lpszClassName = CLASS_NAME;
-    wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
-    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-    if (!RegisterClass(&wc)) return 0;
+    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    if (!RegisterClass(&wc)) {
+        return 0;
+    }
 
-    g_hMainWnd = CreateWindowEx(0, CLASS_NAME, L"Czasomierz Głosowy", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, hInstance, NULL);
-    if (g_hMainWnd == NULL) return 0;
+    g_hMainWnd = CreateWindowEx(0, CLASS_NAME, L"Czasomierz Głosowy", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, hInstance, nullptr);
+    if (!g_hMainWnd) {
+        return 0;
+    }
 
     if (!InitializeSAPI()) {
-        MessageBox(NULL, L"SAPI Initialization Failed!", L"Error", MB_OK);
+        MessageBox(nullptr, L"SAPI Initialization Failed!", L"Error", MB_OK | MB_ICONERROR);
         return 0;
     }
 
     LoadSettings();
-    Speak(L"program czasomierz został uruchomiony", true);
-    AddTrayIcon(g_hMainWnd);
-    SetTimer(g_hMainWnd, ID_TIMER, 1000, NULL); // Timer ticks every second
+    Speak(L"Program czasomierz został uruchomiony.", true, true, false);
 
-    MSG msg = {};
-    while (GetMessage(&msg, NULL, 0, 0)) {
+    AddTrayIcon(g_hMainWnd);
+    SetTimer(g_hMainWnd, ID_TIMER_ANNOUNCE, 1000, nullptr);
+
+    MSG msg{};
+    while (GetMessage(&msg, nullptr, 0, 0)) {
         TranslateMessage(&msg);
         DispatchMessage(&msg);
     }
 
-    KillTimer(g_hMainWnd, ID_TIMER);
+    KillTimer(g_hMainWnd, ID_TIMER_ANNOUNCE);
+    KillTimer(g_hMainWnd, ID_TIMER_ENTER_SINGLE);
     RemoveTrayIcon();
     UninitializeSAPI();
-    return (int)msg.wParam;
+    return static_cast<int>(msg.wParam);
 }
 
-// --- Window Procedure ---
-LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
-    switch (message) {
-        case WM_CREATE:
-            break;
-        case WM_DESTROY:
-            PostQuitMessage(0);
-            break;
-        case WM_TIMER:
-            if (wParam == ID_TIMER) {
-                SYSTEMTIME st;
-                GetLocalTime(&st);
-
-                bool is_active_time = (g_settings.start_hour <= g_settings.end_hour) ?
-                    (st.wHour >= g_settings.start_hour && st.wHour < g_settings.end_hour) :
-                    (st.wHour >= g_settings.start_hour || st.wHour < g_settings.end_hour);
-
-                if (is_active_time && (st.wMinute % g_settings.interval_minutes == 0) && st.wSecond == 0) {
-                    wchar_t buffer[100];
-                    if (st.wMinute == 0) {
-                        swprintf(buffer, 100, L"Jest godzina %d", st.wHour);
-                    } else {
-                        swprintf(buffer, 100, L"Jest godzina %d %d", st.wHour, st.wMinute);
-                    }
-                    Speak(buffer);
-                }
-            }
-            break;
-        case WM_TRAYICON:
-            if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
-                ShowContextMenu(hWnd);
-            }
-            break;
-        case WM_COMMAND:
-            switch (LOWORD(wParam)) {
-                case IDM_EXIT:
-                    Speak(L"Zamykanie czasomierza", true);
-                    Sleep(1000); // Give time for speech to finish
-                    DestroyWindow(hWnd);
-                    break;
-                case IDM_TOGGLE_ENABLED:
-                    g_settings.enabled = !g_settings.enabled;
-                    SaveSettings();
-                    UpdateTrayMenu();
-                    Speak(g_settings.enabled ? L"Ogłoszenia włączone" : L"Ogłoszenia wyłączone", true);
-                    break;
-                case IDM_SETTINGS:
-                    RunInteractiveConfig();
-                    break;
-                case IDM_SAY_TIME_NOW: {
-                    SYSTEMTIME st;
-                    GetLocalTime(&st);
-                    wchar_t buffer[100];
-                    swprintf(buffer, 100, L"Jest godzina %d %d", st.wHour, st.wMinute);
-                    Speak(buffer, true);
-                    break;
-                }
-            }
-            break;
-        default:
-            return DefWindowProc(hWnd, message, wParam, lParam);
-    }
-    return 0;
-}
-
-// --- Tray Icon & Menu ---
 void AddTrayIcon(HWND hWnd) {
     ZeroMemory(&g_nid, sizeof(g_nid));
     g_nid.cbSize = sizeof(NOTIFYICONDATA);
@@ -254,7 +466,7 @@ void AddTrayIcon(HWND hWnd) {
     g_nid.uID = ID_TRAY_APP_ICON;
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     g_nid.uCallbackMessage = WM_TRAYICON;
-    g_nid.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+    g_nid.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     wcscpy_s(g_nid.szTip, _countof(g_nid.szTip), L"Czasomierz Głosowy");
     Shell_NotifyIcon(NIM_ADD, &g_nid);
 }
@@ -263,181 +475,469 @@ void RemoveTrayIcon() {
     Shell_NotifyIcon(NIM_DELETE, &g_nid);
 }
 
-void UpdateTrayMenu() {
-    // The menu is dynamically created, so we don't need to do anything here to update the checkmark
-    // It will be correctly drawn the next time ShowContextMenu is called.
+HMENU BuildVoicesSubMenu() {
+    HMENU sub = CreatePopupMenu();
+    RefreshVoiceCache();
+    for (size_t i = 0; i < g_voiceCache.size(); ++i) {
+        UINT flags = MF_BYPOSITION | MF_STRING;
+        if (g_voiceCache[i].id == g_settings.voice_id) {
+            flags |= MF_CHECKED;
+        }
+        InsertMenu(sub, -1, flags, IDM_VOICE_BASE + static_cast<UINT>(i), g_voiceCache[i].name.c_str());
+    }
+    if (g_voiceCache.empty()) {
+        InsertMenu(sub, -1, MF_BYPOSITION | MF_GRAYED, IDM_VOICE_BASE, L"Brak głosów SAPI");
+    }
+    return sub;
+}
+
+HMENU BuildRatesSubMenu() {
+    HMENU sub = CreatePopupMenu();
+    for (int rate = -10; rate <= 10; ++rate) {
+        wchar_t label[32];
+        swprintf(label, 32, L"Prędkość %d", rate);
+        UINT flags = MF_BYPOSITION | MF_STRING;
+        if (rate == g_settings.speech_rate) {
+            flags |= MF_CHECKED;
+        }
+        InsertMenu(sub, -1, flags, IDM_RATE_BASE + (rate + 10), label);
+    }
+    return sub;
+}
+
+HMENU BuildIntervalSubMenu() {
+    HMENU sub = CreatePopupMenu();
+    for (size_t i = 0; i < _countof(kIntervalOptions); ++i) {
+        UINT flags = MF_BYPOSITION | MF_STRING;
+        if (kIntervalOptions[i].minutes == g_settings.interval_minutes) {
+            flags |= MF_CHECKED;
+        }
+        InsertMenu(sub, -1, flags, IDM_INTERVAL_BASE + static_cast<UINT>(i), kIntervalOptions[i].label);
+    }
+    return sub;
 }
 
 void ShowContextMenu(HWND hWnd) {
-    POINT pt;
+    POINT pt{};
     GetCursorPos(&pt);
-    HMENU hMenu = CreatePopupMenu();
-    if (hMenu) {
-        UINT flags = g_settings.enabled ? MF_CHECKED : MF_UNCHECKED;
-        InsertMenu(hMenu, -1, MF_BYPOSITION | flags, IDM_TOGGLE_ENABLED, L"Włącz ogłoszenia");
-        InsertMenu(hMenu, -1, MF_BYPOSITION, IDM_SAY_TIME_NOW, L"Powiedz czas teraz");
-        InsertMenu(hMenu, -1, MF_BYPOSITION, IDM_SETTINGS, L"Ustawienia...");
-        InsertMenu(hMenu, -1, MF_SEPARATOR, 0, NULL);
-        InsertMenu(hMenu, -1, MF_BYPOSITION, IDM_EXIT, L"Zamknij");
 
-        SetForegroundWindow(hWnd);
-        TrackPopupMenu(hMenu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hWnd, NULL);
-        DestroyMenu(hMenu);
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
     }
+
+    HMENU voiceSubMenu = BuildVoicesSubMenu();
+    HMENU rateSubMenu = BuildRatesSubMenu();
+    HMENU intervalSubMenu = BuildIntervalSubMenu();
+
+    const UINT enabledFlags = g_settings.enabled ? MF_CHECKED : MF_UNCHECKED;
+    InsertMenu(menu, -1, MF_BYPOSITION | enabledFlags, IDM_TOGGLE_ENABLED, L"Włącz ogłoszenia");
+    InsertMenu(menu, -1, MF_BYPOSITION, IDM_SAY_TIME_NOW, L"Powiedz czas teraz");
+    InsertMenu(menu, -1, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(voiceSubMenu), L"Syntezator");
+    InsertMenu(menu, -1, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(rateSubMenu), L"Prędkość" );
+    InsertMenu(menu, -1, MF_BYPOSITION | MF_POPUP, reinterpret_cast<UINT_PTR>(intervalSubMenu), L"Interwał");
+    InsertMenu(menu, -1, MF_BYPOSITION, IDM_SETTINGS, L"Ustawienia...");
+    InsertMenu(menu, -1, MF_SEPARATOR, 0, nullptr);
+    InsertMenu(menu, -1, MF_BYPOSITION, IDM_EXIT, L"Zamknij");
+
+    SetForegroundWindow(hWnd);
+    TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hWnd, nullptr);
+    DestroyMenu(menu);
 }
 
-// --- Interactive Configuration ---
-std::vector<std::wstring> GetSapiVoices() {
-    std::vector<std::wstring> voices;
-    ISpObjectTokenCategory* pSpCategory = NULL;
-    if (FAILED(CoCreateInstance(CLSID_SpObjectTokenCategory, NULL, CLSCTX_ALL, IID_ISpObjectTokenCategory, (void**)&pSpCategory))) {
-        return voices;
+void HandleTrayEnterGesture(HWND hWnd) {
+    const DWORD now = GetTickCount();
+    if (g_pendingTrayEnter && (now - g_lastTrayEnterTick <= kDoubleEnterThresholdMs)) {
+        g_pendingTrayEnter = false;
+        KillTimer(hWnd, ID_TIMER_ENTER_SINGLE);
+        ShowContextMenu(hWnd);
+        return;
     }
 
-    if (FAILED(pSpCategory->SetId(SPCAT_VOICES, FALSE))) {
-        pSpCategory->Release();
-        return voices;
-    }
+    g_pendingTrayEnter = true;
+    g_lastTrayEnterTick = now;
+    SetTimer(hWnd, ID_TIMER_ENTER_SINGLE, kDoubleEnterThresholdMs, nullptr);
+}
 
-    IEnumSpObjectTokens* pEnumTokens = NULL;
-    if (FAILED(pSpCategory->EnumTokens(NULL, NULL, &pEnumTokens))) {
-        pSpCategory->Release();
-        return voices;
-    }
-
-    ULONG count = 0;
-    pEnumTokens->GetCount(&count);
-
-    for (ULONG i = 0; i < count; i++) {
-        ISpObjectToken* pVoiceToken = NULL;
-        if (SUCCEEDED(pEnumTokens->Next(1, &pVoiceToken, NULL))) {
-            ISpDataKey* pDataKey = NULL;
-            if (SUCCEEDED(pVoiceToken->OpenKey(L"Attributes", &pDataKey))) {
-                WCHAR* pszDescription = NULL;
-                if (SUCCEEDED(pDataKey->GetStringValue(L"Name", &pszDescription))) {
-                    voices.push_back(pszDescription);
-                    CoTaskMemFree(pszDescription);
-                }
-                pDataKey->Release();
-            }
-            pVoiceToken->Release();
+void AddComboIntValues(HWND combo, int from, int to, int selected) {
+    int selectedIndex = 0;
+    for (int v = from, i = 0; v <= to; ++v, ++i) {
+        wchar_t text[16];
+        swprintf(text, 16, L"%02d", v);
+        SendMessage(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
+        if (v == selected) {
+            selectedIndex = i;
         }
     }
+    SendMessage(combo, CB_SETCURSEL, selectedIndex, 0);
+}
 
-    pEnumTokens->Release();
-    pSpCategory->Release();
-    return voices;
+void AddIntervalOptionsToCombo(HWND combo, int selectedMinutes) {
+    int selectedIndex = 0;
+    for (int i = 0; i < static_cast<int>(_countof(kIntervalOptions)); ++i) {
+        const int idx = static_cast<int>(SendMessage(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(kIntervalOptions[i].label)));
+        SendMessage(combo, CB_SETITEMDATA, idx, static_cast<LPARAM>(kIntervalOptions[i].minutes));
+        if (kIntervalOptions[i].minutes == selectedMinutes) {
+            selectedIndex = i;
+        }
+    }
+    SendMessage(combo, CB_SETCURSEL, selectedIndex, 0);
+}
+
+void AddRateOptionsToCombo(HWND combo, long selectedRate) {
+    int selectedIndex = 10;
+    for (int rate = -10, i = 0; rate <= 10; ++rate, ++i) {
+        wchar_t label[32];
+        swprintf(label, 32, L"%d", rate);
+        const int idx = static_cast<int>(SendMessage(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label)));
+        SendMessage(combo, CB_SETITEMDATA, idx, static_cast<LPARAM>(rate));
+        if (rate == selectedRate) {
+            selectedIndex = i;
+        }
+    }
+    SendMessage(combo, CB_SETCURSEL, selectedIndex, 0);
+}
+
+struct SettingsDialogState {
+    Settings working;
+    std::vector<VoiceInfo> voices;
+    bool accepted = false;
+};
+
+void PopulateSettingsControls(HWND hWnd, SettingsDialogState* state) {
+    HFONT hFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+
+    auto makeLabel = [&](int x, int y, int w, int h, const wchar_t* text) {
+        HWND ctl = CreateWindowEx(0, L"STATIC", text, WS_CHILD | WS_VISIBLE,
+            x, y, w, h, hWnd, nullptr, nullptr, nullptr);
+        SendMessage(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+    };
+
+    const DWORD comboStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL;
+
+    makeLabel(20, 12, 490, 30, L"Użyj klawisza Tab, aby przechodzić po polach. Zmiana głosu i prędkości odtwarza próbkę.");
+
+    makeLabel(20, 48, 180, 20, L"Syntezator:");
+    HWND voiceCombo = CreateWindowEx(0, L"COMBOBOX", nullptr, comboStyle, 220, 46, 290, 200, hWnd, reinterpret_cast<HMENU>(IDC_VOICE_COMBO), nullptr, nullptr);
+    makeLabel(220, 70, 290, 18, L"Opis: wybór aktywnego głosu SAPI.");
+
+    makeLabel(20, 92, 180, 20, L"Prędkość mowy:");
+    HWND rateCombo = CreateWindowEx(0, L"COMBOBOX", nullptr, comboStyle, 220, 90, 120, 240, hWnd, reinterpret_cast<HMENU>(IDC_RATE_COMBO), nullptr, nullptr);
+    makeLabel(350, 92, 160, 18, L"Opis: -10 wolniej, 10 szybciej.");
+
+    makeLabel(20, 126, 180, 20, L"Interwał ogłoszeń:");
+    HWND intervalCombo = CreateWindowEx(0, L"COMBOBOX", nullptr, comboStyle, 220, 124, 180, 160, hWnd, reinterpret_cast<HMENU>(IDC_INTERVAL_COMBO), nullptr, nullptr);
+    makeLabel(410, 126, 100, 18, L"Opis: co ile minut.");
+
+    makeLabel(20, 160, 190, 20, L"Czas rozpoczęcia ogłaszania:");
+    HWND startHourCombo = CreateWindowEx(0, L"COMBOBOX", nullptr, comboStyle, 220, 158, 80, 220, hWnd, reinterpret_cast<HMENU>(IDC_START_HOUR_COMBO), nullptr, nullptr);
+    makeLabel(305, 160, 20, 20, L":");
+    HWND startMinuteCombo = CreateWindowEx(0, L"COMBOBOX", nullptr, comboStyle, 325, 158, 80, 220, hWnd, reinterpret_cast<HMENU>(IDC_START_MINUTE_COMBO), nullptr, nullptr);
+    makeLabel(410, 160, 100, 18, L"Opis: godzina i minuta.");
+
+    makeLabel(20, 194, 190, 20, L"Czas zakończenia ogłaszania:");
+    HWND endHourCombo = CreateWindowEx(0, L"COMBOBOX", nullptr, comboStyle, 220, 192, 80, 220, hWnd, reinterpret_cast<HMENU>(IDC_END_HOUR_COMBO), nullptr, nullptr);
+    makeLabel(305, 194, 20, 20, L":");
+    HWND endMinuteCombo = CreateWindowEx(0, L"COMBOBOX", nullptr, comboStyle, 325, 192, 80, 220, hWnd, reinterpret_cast<HMENU>(IDC_END_MINUTE_COMBO), nullptr, nullptr);
+    makeLabel(410, 194, 100, 18, L"Opis: godzina i minuta.");
+
+    HWND saveBtn = CreateWindowEx(0, L"BUTTON", L"Zapisz", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        320, 244, 90, 30, hWnd, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
+    HWND cancelBtn = CreateWindowEx(0, L"BUTTON", L"Anuluj", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+        420, 244, 90, 30, hWnd, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
+
+    const HWND controls[] = { voiceCombo, rateCombo, intervalCombo, startHourCombo, startMinuteCombo, endHourCombo, endMinuteCombo, saveBtn, cancelBtn };
+    for (HWND ctl : controls) {
+        SendMessage(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
+    }
+
+    int voiceSelection = 0;
+    for (size_t i = 0; i < state->voices.size(); ++i) {
+        const int idx = static_cast<int>(SendMessage(voiceCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(state->voices[i].name.c_str())));
+        SendMessage(voiceCombo, CB_SETITEMDATA, idx, static_cast<LPARAM>(i));
+        if (state->voices[i].id == state->working.voice_id) {
+            voiceSelection = static_cast<int>(i);
+        }
+    }
+    if (!state->voices.empty()) {
+        SendMessage(voiceCombo, CB_SETCURSEL, voiceSelection, 0);
+    }
+
+    AddRateOptionsToCombo(rateCombo, state->working.speech_rate);
+    AddIntervalOptionsToCombo(intervalCombo, state->working.interval_minutes);
+    AddComboIntValues(startHourCombo, 0, 23, state->working.start_hour);
+    AddComboIntValues(startMinuteCombo, 0, 59, state->working.start_minute);
+    AddComboIntValues(endHourCombo, 0, 23, state->working.end_hour);
+    AddComboIntValues(endMinuteCombo, 0, 59, state->working.end_minute);
+
+    SetFocus(voiceCombo);
+}
+
+long GetComboSelectedItemData(HWND combo) {
+    const int idx = static_cast<int>(SendMessage(combo, CB_GETCURSEL, 0, 0));
+    if (idx == CB_ERR) {
+        return 0;
+    }
+    return static_cast<long>(SendMessage(combo, CB_GETITEMDATA, idx, 0));
+}
+
+int GetComboSelectedNumber(HWND combo, int fallback) {
+    wchar_t buf[32]{};
+    const int idx = static_cast<int>(SendMessage(combo, CB_GETCURSEL, 0, 0));
+    if (idx == CB_ERR) {
+        return fallback;
+    }
+    SendMessage(combo, CB_GETLBTEXT, idx, reinterpret_cast<LPARAM>(buf));
+    return _wtoi(buf);
+}
+
+LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    auto* state = reinterpret_cast<SettingsDialogState*>(GetWindowLongPtr(hWnd, GWLP_USERDATA));
+
+    switch (msg) {
+    case WM_NCCREATE: {
+        auto* create = reinterpret_cast<CREATESTRUCT*>(lParam);
+        SetWindowLongPtr(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        return TRUE;
+    }
+    case WM_CREATE:
+        state = reinterpret_cast<SettingsDialogState*>(GetWindowLongPtr(hWnd, GWLP_USERDATA));
+        PopulateSettingsControls(hWnd, state);
+        return 0;
+    case WM_COMMAND: {
+        const int id = LOWORD(wParam);
+        const int code = HIWORD(wParam);
+
+        if (id == IDC_VOICE_COMBO && code == CBN_SELCHANGE && state) {
+            const HWND voiceCombo = GetDlgItem(hWnd, IDC_VOICE_COMBO);
+            const int sel = static_cast<int>(SendMessage(voiceCombo, CB_GETCURSEL, 0, 0));
+            if (sel != CB_ERR && sel >= 0 && sel < static_cast<int>(state->voices.size())) {
+                state->working.voice_id = state->voices[static_cast<size_t>(sel)].id;
+                SpeakVoiceRatePreview(state->working.voice_id, state->working.speech_rate);
+            }
+        }
+
+        if (id == IDC_RATE_COMBO && code == CBN_SELCHANGE && state) {
+            const HWND rateCombo = GetDlgItem(hWnd, IDC_RATE_COMBO);
+            state->working.speech_rate = GetComboSelectedItemData(rateCombo);
+            SpeakVoiceRatePreview(state->working.voice_id, state->working.speech_rate);
+        }
+
+        if (id == IDOK && state) {
+            const HWND voiceCombo = GetDlgItem(hWnd, IDC_VOICE_COMBO);
+            const HWND rateCombo = GetDlgItem(hWnd, IDC_RATE_COMBO);
+            const HWND intervalCombo = GetDlgItem(hWnd, IDC_INTERVAL_COMBO);
+            const HWND startHourCombo = GetDlgItem(hWnd, IDC_START_HOUR_COMBO);
+            const HWND startMinuteCombo = GetDlgItem(hWnd, IDC_START_MINUTE_COMBO);
+            const HWND endHourCombo = GetDlgItem(hWnd, IDC_END_HOUR_COMBO);
+            const HWND endMinuteCombo = GetDlgItem(hWnd, IDC_END_MINUTE_COMBO);
+
+            const int voiceSel = static_cast<int>(SendMessage(voiceCombo, CB_GETCURSEL, 0, 0));
+            if (voiceSel != CB_ERR && voiceSel >= 0 && voiceSel < static_cast<int>(state->voices.size())) {
+                state->working.voice_id = state->voices[static_cast<size_t>(voiceSel)].id;
+            }
+
+            state->working.speech_rate = GetComboSelectedItemData(rateCombo);
+            state->working.interval_minutes = static_cast<int>(GetComboSelectedItemData(intervalCombo));
+            state->working.start_hour = GetComboSelectedNumber(startHourCombo, state->working.start_hour);
+            state->working.start_minute = GetComboSelectedNumber(startMinuteCombo, state->working.start_minute);
+            state->working.end_hour = GetComboSelectedNumber(endHourCombo, state->working.end_hour);
+            state->working.end_minute = GetComboSelectedNumber(endMinuteCombo, state->working.end_minute);
+
+            state->accepted = true;
+            DestroyWindow(hWnd);
+            return 0;
+        }
+
+        if (id == IDCANCEL) {
+            DestroyWindow(hWnd);
+            return 0;
+        }
+        break;
+    }
+    case WM_CLOSE:
+        DestroyWindow(hWnd);
+        return 0;
+    }
+
+    return DefWindowProc(hWnd, msg, wParam, lParam);
 }
 
 void RunInteractiveConfig() {
-    if (!AllocConsole()) {
-        MessageBox(g_hMainWnd, L"Nie można utworzyć konsoli do konfiguracji.", L"Błąd", MB_OK);
+    RefreshVoiceCache();
+
+    SettingsDialogState state;
+    state.working = g_settings;
+    state.voices = g_voiceCache;
+
+    const wchar_t SETTINGS_CLASS[] = L"CzasomierzSettingsWindowClass";
+    static bool classRegistered = false;
+
+    if (!classRegistered) {
+        WNDCLASS wc{};
+        wc.lpfnWndProc = SettingsWndProc;
+        wc.hInstance = GetModuleHandle(nullptr);
+        wc.lpszClassName = SETTINGS_CLASS;
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
+        wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+        if (!RegisterClass(&wc)) {
+            MessageBox(g_hMainWnd, L"Nie można zarejestrować okna ustawień.", L"Błąd", MB_OK | MB_ICONERROR);
+            return;
+        }
+        classRegistered = true;
+    }
+
+    RECT rc{};
+    GetWindowRect(GetDesktopWindow(), &rc);
+    const int width = 540;
+    const int height = 340;
+    const int x = (rc.right - width) / 2;
+    const int y = (rc.bottom - height) / 2;
+
+    EnableWindow(g_hMainWnd, FALSE);
+    HWND hSettings = CreateWindowEx(
+        WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT,
+        SETTINGS_CLASS,
+        L"Ustawienia Czasomierza Głosowego",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        x,
+        y,
+        width,
+        height,
+        g_hMainWnd,
+        nullptr,
+        GetModuleHandle(nullptr),
+        &state);
+
+    if (!hSettings) {
+        EnableWindow(g_hMainWnd, TRUE);
+        MessageBox(g_hMainWnd, L"Nie można otworzyć okna ustawień.", L"Błąd", MB_OK | MB_ICONERROR);
         return;
     }
-    
-    FILE* dummy;
-    freopen_s(&dummy, "CONOUT$", "w", stdout);
-    freopen_s(&dummy, "CONIN$", "r", stdin);
-    
-    SetConsoleOutputCP(CP_UTF8);
-    std::wcout.imbue(std::locale(""));
-    std::wcin.imbue(std::locale(""));
 
-    std::wcout << L"--- Konfiguracja Czasomierza Głosowego ---\n" << std::endl;
+    ShowWindow(hSettings, SW_SHOW);
+    UpdateWindow(hSettings);
 
-    // 1. Voice Selection
-    auto voices = GetSapiVoices();
-    if (!voices.empty()) {
-        std::wcout << L"Wybierz głos syntezatora:" << std::endl;
-        for (size_t i = 0; i < voices.size(); ++i) {
-            std::wcout << L"  " << (i + 1) << L": " << voices[i] << std::endl;
-        }
-        std::wstring input;
-        int choice = -1;
-        while (true) {
-            std::wcout << L"\nWybierz numer głosu [" << (g_settings.voice_index + 1) << L"]: ";
-            std::getline(std::wcin, input);
-            if (input.empty()) {
-                break; // Keep current setting
-            }
-            try {
-                choice = std::stoi(input) - 1;
-                if (choice >= 0 && choice < (int)voices.size()) {
-                    g_settings.voice_index = choice;
-                    std::wstring test_msg = L"Wybrano głos: " + voices[choice];
-                    Speak(test_msg, true);
-                    break;
-                }
-                std::wcout << L"Numer poza zakresem." << std::endl;
-            } catch (...) {
-                std::wcout << L"Nieprawidłowa wartość." << std::endl;
-            }
+    MSG msg{};
+    while (IsWindow(hSettings) && GetMessage(&msg, nullptr, 0, 0)) {
+        if (!IsDialogMessage(hSettings, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
         }
     }
 
-    // 2. Speech Rate
-    std::wcout << L"\nUstaw szybkość mowy (od -10 do 10, obecna: " << g_settings.speech_rate << L")." << std::endl;
-    std::wstring input;
-    int rate = 0;
-    while (true) {
-        std::wcout << L"Podaj szybkość [-10 do 10] [" << g_settings.speech_rate << L"]: ";
-        std::getline(std::wcin, input);
-        if (input.empty()) break;
-        try {
-            rate = std::stoi(input);
-            if (rate >= -10 && rate <= 10) {
-                g_settings.speech_rate = rate;
-                Speak(L"Test szybkości mowy.", true);
-                break;
+    EnableWindow(g_hMainWnd, TRUE);
+    SetForegroundWindow(g_hMainWnd);
+
+    if (state.accepted) {
+        g_settings = state.working;
+        EnsureValidVoiceSelection();
+        SaveSettings();
+        Speak(L"Ustawienia zapisane.", true, true, false);
+    }
+}
+
+LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_DESTROY:
+        PostQuitMessage(0);
+        return 0;
+
+    case WM_TIMER:
+        if (wParam == ID_TIMER_ANNOUNCE) {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+
+            if (IsWithinActiveWindow(st) &&
+                (st.wMinute % g_settings.interval_minutes == 0) &&
+                st.wSecond == 0) {
+                SayCurrentTime(false);
             }
-            std::wcout << L"Wartość poza zakresem." << std::endl;
-        } catch (...) {
-            std::wcout << L"Nieprawidłowa wartość." << std::endl;
+            return 0;
         }
+
+        if (wParam == ID_TIMER_ENTER_SINGLE) {
+            KillTimer(hWnd, ID_TIMER_ENTER_SINGLE);
+            if (g_pendingTrayEnter) {
+                g_pendingTrayEnter = false;
+                SayCurrentTime(true);
+            }
+            return 0;
+        }
+        break;
+
+    case WM_TRAYICON:
+        if (wParam == ID_TRAY_APP_ICON) {
+            if (lParam == WM_LBUTTONUP) {
+                ShowContextMenu(hWnd);
+                return 0;
+            }
+            if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
+                SayCurrentTime(true);
+                return 0;
+            }
+            if (lParam == NIN_KEYSELECT || lParam == NIN_SELECT) {
+                HandleTrayEnterGesture(hWnd);
+                return 0;
+            }
+        }
+        break;
+
+    case WM_COMMAND: {
+        const UINT id = LOWORD(wParam);
+
+        if (id == IDM_EXIT) {
+            Speak(L"Zamykanie czasomierza.", true, true, true);
+            DestroyWindow(hWnd);
+            return 0;
+        }
+
+        if (id == IDM_TOGGLE_ENABLED) {
+            g_settings.enabled = !g_settings.enabled;
+            SaveSettings();
+            Speak(g_settings.enabled ? L"Ogłoszenia włączone." : L"Ogłoszenia wyłączone.", true, true, false);
+            return 0;
+        }
+
+        if (id == IDM_SETTINGS) {
+            RunInteractiveConfig();
+            return 0;
+        }
+
+        if (id == IDM_SAY_TIME_NOW) {
+            SayCurrentTime(true);
+            return 0;
+        }
+
+        if (id >= IDM_VOICE_BASE && id < IDM_RATE_BASE) {
+            RefreshVoiceCache();
+            const size_t idx = static_cast<size_t>(id - IDM_VOICE_BASE);
+            if (idx < g_voiceCache.size()) {
+                g_settings.voice_id = g_voiceCache[idx].id;
+                SaveSettings();
+                SpeakVoiceRatePreview(g_settings.voice_id, g_settings.speech_rate);
+            }
+            return 0;
+        }
+
+        if (id >= IDM_RATE_BASE && id < IDM_INTERVAL_BASE) {
+            g_settings.speech_rate = static_cast<long>(id - IDM_RATE_BASE) - 10;
+            SaveSettings();
+            SpeakVoiceRatePreview(g_settings.voice_id, g_settings.speech_rate);
+            return 0;
+        }
+
+        if (id >= IDM_INTERVAL_BASE && id < IDM_INTERVAL_BASE + _countof(kIntervalOptions)) {
+            const size_t idx = static_cast<size_t>(id - IDM_INTERVAL_BASE);
+            g_settings.interval_minutes = kIntervalOptions[idx].minutes;
+            SaveSettings();
+            Speak(L"Interwał został zmieniony.", true, true, false);
+            return 0;
+        }
+        break;
+    }
     }
 
-    // 3. Interval
-    std::wcout << L"\nWybierz interwał ogłoszeń:" << std::endl;
-    std::wcout << L"1. Co 1 minutę\n2. Co 15 minut\n3. Co 30 minut\n4. Co godzinę (60 min)" << std::endl;
-    int current_interval_option = (g_settings.interval_minutes == 1) ? 1 : (g_settings.interval_minutes == 15) ? 2 : (g_settings.interval_minutes == 60) ? 4 : 3;
-    while (true) {
-        std::wcout << L"Wybierz opcję [" << current_interval_option << L"]: ";
-        std::getline(std::wcin, input);
-        if (input.empty()) break;
-        if (input == L"1") { g_settings.interval_minutes = 1; break; }
-        if (input == L"2") { g_settings.interval_minutes = 15; break; }
-        if (input == L"3") { g_settings.interval_minutes = 30; break; }
-        if (input == L"4") { g_settings.interval_minutes = 60; break; }
-        std::wcout << L"Nieprawidłowy wybór." << std::endl;
-    }
-
-    // 4. Active Hours
-    std::wcout << L"\nUstaw zakres godzin działania:" << std::endl;
-    while (true) {
-        std::wcout << L"Godzina rozpoczęcia (0-23) [" << g_settings.start_hour << L"]: ";
-        std::getline(std::wcin, input);
-        if (input.empty()) break;
-        try {
-            int hour = std::stoi(input);
-            if (hour >= 0 && hour <= 23) { g_settings.start_hour = hour; break; }
-        } catch (...) {}
-        std::wcout << L"Nieprawidłowa wartość." << std::endl;
-    }
-    while (true) {
-        std::wcout << L"Godzina zakończenia (0-23) [" << g_settings.end_hour << L"]: ";
-        std::getline(std::wcin, input);
-        if (input.empty()) break;
-        try {
-            int hour = std::stoi(input);
-            if (hour >= 0 && hour <= 23) { g_settings.end_hour = hour; break; }
-        } catch (...) {}
-        std::wcout << L"Nieprawidłowa wartość." << std::endl;
-    }
-
-    SaveSettings();
-    std::wcout << L"\n--- Konfiguracja zakończona. Zmiany zostaną zastosowane. ---" << std::endl;
-    std::wcout << L"Naciśnij Enter, aby zamknąć to okno." << std::endl;
-    std::wcin.get();
-
-    FreeConsole();
+    return DefWindowProc(hWnd, message, wParam, lParam);
 }
